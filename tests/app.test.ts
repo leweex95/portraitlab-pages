@@ -21,7 +21,16 @@ describe("initial application shell", () => {
 
     renderApp(root);
 
-    expect(root.textContent).toContain("not identity verification");
+    expect(root.textContent).toContain("not verify identity");
+    expect(root.textContent).toContain("Face detection locates face regions");
     expect(root.textContent).toContain("authorized to use");
+  });
+
+  it("keeps setup and invalid-configuration states accessible", () => {
+    const root = document.createElement("div");
+
+    renderApp(root, { apiConfigured: false, invalidApiConfiguration: true });
+
+    expect(root.querySelector('[role="status"]')?.textContent).toContain("configuration is invalid");
   });
 });
