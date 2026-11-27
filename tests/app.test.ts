@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mountApp, type PortraitApp } from "../src/app";
-import { JobsApiError } from "../src/api/jobs";
+import { JobsApiClient, JobsApiError } from "../src/api/jobs";
+import { validResultReport } from "./helpers/result-report";
 
 const API_URL = new URL("http://localhost:8787");
 const TOKEN = "encoded-claims.signature";
@@ -34,6 +35,18 @@ function makeFile(name: string, type = "image/png"): File {
   return new File([new Uint8Array([1, 2, 3])], name, { type });
 }
 
+function jobStatus(status: "QUEUED" | "COMPLETED" | "FAILED" = "QUEUED") {
+  return {
+    job_id: "00000000-0000-4000-8000-000000000001",
+    status,
+    created_at: "2026-11-27T12:00:00.000Z",
+    expires_at: "2026-11-28T12:00:00.000Z",
+    processing_started_at: status === "COMPLETED" || status === "FAILED" ? "2026-11-27T12:00:01.000Z" : null,
+    completed_at: status === "COMPLETED" ? "2026-11-27T12:00:04.000Z" : null,
+    error_code: status === "FAILED" ? "PROCESSING_FAILED" : null,
+  } as const;
+}
+
 async function chooseFile(slot: "image-a" | "image-b", file: File, expectedText: string): Promise<void> {
   const input = root.querySelector<HTMLInputElement>(`[data-file-slot="${slot}"]`)!;
   Object.defineProperty(input, "files", {
@@ -52,7 +65,10 @@ beforeEach(() => {
   root = document.createElement("div");
   document.body.append(root);
   objectUrlSequence = 0;
-  createObjectUrl = vi.fn(() => `blob:portrait-${objectUrlSequence++}`);
+  createObjectUrl = vi.fn((blob: Blob) => {
+    void blob;
+    return `blob:portrait-${objectUrlSequence++}`;
+  });
   revokeObjectUrl = vi.fn();
   Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectUrl });
   Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeObjectUrl });
@@ -237,7 +253,7 @@ describe("PortraitLab authentication and upload controls", () => {
     ) => {
       expect(images.operation).toBe("face_quality");
       expect(token).toBe(TOKEN);
-      return "00000000-0000-4000-8000-000000000001";
+      return jobStatus();
     });
     app = mountApp(root, {
       apiBaseUrl: API_URL,
@@ -260,6 +276,88 @@ describe("PortraitLab authentication and upload controls", () => {
     expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({ operation: "face_quality" });
     expect(onSubmit.mock.calls[0]?.[1]).toBe(TOKEN);
     expect(root.querySelector("#submit-status")?.textContent).toContain("Analysis queued");
+  });
+
+  it("polls a queued job to completion, renders the report, and deletes job data", async () => {
+    addSessionHandoff();
+    const jobFetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      if (url.pathname.endsWith("/result")) return Response.json(validResultReport);
+      return Response.json({ job: jobStatus("COMPLETED") });
+    }) as typeof fetch;
+    const jobsApi = new JobsApiClient(API_URL, jobFetcher);
+    const pollingGate: { release: () => void } = { release: () => {} };
+    app = mountApp(root, {
+      apiBaseUrl: API_URL,
+      fetcher: authFetcher(),
+      jobsApi,
+      pollingPause: () => new Promise<void>((resolve) => { pollingGate.release = resolve; }),
+      decodeImage: async () => ({ width: 320, height: 240 }),
+      onSubmit: async () => jobStatus(),
+    });
+    await app.ready;
+    await chooseFile("image-a", makeFile("result-a.png"), "result-a.png");
+    await chooseFile("image-b", makeFile("result-b.png"), "result-b.png");
+    root.querySelector<HTMLInputElement>("#authorized-use")!.click();
+    root.querySelector<HTMLFormElement>("#analysis-form")!.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() => expect(root.querySelector("#job-state-badge")?.textContent).toBe("QUEUED"));
+    expect(root.querySelector("#job-state-message")?.textContent).toContain("runner is offline");
+    expect(root.querySelector<HTMLInputElement>('[data-file-slot="image-a"]')?.disabled).toBe(true);
+    pollingGate.release();
+    await vi.waitFor(() => expect(root.querySelector<HTMLElement>("#result-panel")?.hidden).toBe(false));
+    expect(root.querySelector("#job-state-badge")?.textContent).toBe("COMPLETED");
+    expect(root.querySelector("#result-content")?.textContent).toContain("Faces detected");
+    expect(root.querySelector("#result-content")?.textContent).toContain("91%");
+    expect(root.querySelector("#result-content")?.textContent).toContain("1,245 ms");
+    expect(root.querySelector<HTMLButtonElement>("#delete-job")?.hidden).toBe(false);
+
+    const downloadClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    root.querySelector<HTMLButtonElement>("#download-result")!.click();
+    expect(downloadClick).toHaveBeenCalledOnce();
+    expect(createObjectUrl).toHaveBeenCalledWith(expect.any(Blob));
+    const downloadedBlob = vi.mocked(createObjectUrl).mock.calls.at(-1)![0];
+    const downloadedText = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(downloadedBlob);
+    });
+    expect(downloadedText).toContain('"operation": {');
+
+    root.querySelector<HTMLButtonElement>("#delete-job")!.click();
+    await vi.waitFor(() => expect(root.querySelector<HTMLElement>("#job-panel")?.hidden).toBe(true));
+    expect(root.querySelector("[data-preview-slot='image-a']")?.textContent).toContain("No image selected");
+    expect(root.querySelector("[data-preview-slot='image-b']")?.textContent).toContain("No image selected");
+    expect(vi.mocked(jobFetcher).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
+  });
+
+  it("renders a safe failure state for a failed processor job", async () => {
+    addSessionHandoff();
+    const jobsApi = new JobsApiClient(API_URL, vi.fn(async () => Response.json({ job: jobStatus("FAILED") })) as typeof fetch);
+    app = mountApp(root, {
+      apiBaseUrl: API_URL,
+      fetcher: authFetcher(),
+      jobsApi,
+      pollingPause: async () => {},
+      decodeImage: async () => ({ width: 320, height: 240 }),
+      onSubmit: async () => jobStatus(),
+    });
+    await app.ready;
+    await chooseFile("image-a", makeFile("failed-a.png"), "failed-a.png");
+    await chooseFile("image-b", makeFile("failed-b.png"), "failed-b.png");
+    root.querySelector<HTMLInputElement>("#authorized-use")!.click();
+    root.querySelector<HTMLFormElement>("#analysis-form")!.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() => expect(root.querySelector("#job-state-badge")?.textContent).toBe("FAILED"));
+    expect(root.querySelector("#job-error")?.textContent).toContain("processor could not complete");
+    expect(root.querySelector("#result-panel")?.hasAttribute("hidden")).toBe(true);
+    expect(root.textContent).not.toContain("stack trace");
   });
 
   it("clears the in-memory session after logout", async () => {

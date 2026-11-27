@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { JobsApiClient } from "../src/api/jobs";
+import { validResultReport } from "./helpers/result-report";
 
 const API_URL = new URL("https://portraitlab-api.example.test");
 const JOB_ID = "00000000-0000-4000-8000-000000000001";
@@ -78,5 +79,40 @@ describe("authenticated image job submission", () => {
     const malformed = new JobsApiClient(API_URL, vi.fn(async () => Response.json({ job: {} })) as typeof fetch);
     await expect(malformed.submitImages("token", new File(["a"], "a.png", { type: "image/png" }), new File(["b"], "b.png", { type: "image/png" })))
       .rejects.toMatchObject({ code: "INVALID_API_RESPONSE" });
+  });
+
+  it("retrieves validated status and result with owner bearer auth", async () => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname.endsWith("/result")) return Response.json(validResultReport);
+      return Response.json({ job: JOB });
+    }) as typeof fetch;
+    const client = new JobsApiClient(API_URL, fetcher);
+
+    await expect(client.getStatus("token", JOB_ID)).resolves.toMatchObject(JOB);
+    await expect(client.getResult("token", JOB_ID)).resolves.toEqual(validResultReport);
+    expect(new URL(vi.mocked(fetcher).mock.calls[0]![0].toString()).pathname).toBe(`/api/v1/jobs/${JOB_ID}`);
+    expect(new URL(vi.mocked(fetcher).mock.calls[1]![0].toString()).pathname).toBe(`/api/v1/jobs/${JOB_ID}/result`);
+    for (const [, init] of vi.mocked(fetcher).mock.calls) {
+      expect(init?.method).toBe("GET");
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer token");
+      expect(init?.credentials).toBe("omit");
+    }
+  });
+
+  it("rejects malformed or cross-job result envelopes", async () => {
+    const wrongJob = { ...validResultReport, job_id: "00000000-0000-4000-8000-000000000099" };
+    const client = new JobsApiClient(API_URL, vi.fn(async () => Response.json(wrongJob)) as typeof fetch);
+    await expect(client.getResult("token", JOB_ID)).rejects.toMatchObject({ code: "INVALID_API_RESPONSE" });
+  });
+
+  it("deletes a terminal job through the authenticated API", async () => {
+    const fetcher = vi.fn(async () => new Response(null, { status: 204 })) as typeof fetch;
+    const client = new JobsApiClient(API_URL, fetcher);
+    await expect(client.deleteJob("token", JOB_ID)).resolves.toBeUndefined();
+    const [url, init] = vi.mocked(fetcher).mock.calls[0]!;
+    expect(new URL(url.toString()).pathname).toBe(`/api/v1/jobs/${JOB_ID}`);
+    expect(init?.method).toBe("DELETE");
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer token");
   });
 });

@@ -1,6 +1,10 @@
 import { AuthApiClient, AuthApiError, isAuthHandoff } from "./api/auth";
+import { JobsApiClient, JobsApiError } from "./api/jobs";
+import { monitorJobStatus } from "./api/job-poller";
+import type { JobStatusResponse, ProcessingResultReport } from "./api/types";
 import type { PreparedImage, ImageDecoder } from "./uploads";
 import { ImageFileError, prepareImageFile, releasePreparedImage, SUPPORTED_IMAGE_TYPES } from "./uploads";
+import { renderProcessingResult } from "./results";
 
 type ImageSlot = "image-a" | "image-b";
 
@@ -10,10 +14,13 @@ export interface AppOptions {
   fetcher?: typeof fetch;
   windowRef?: Window;
   decodeImage?: ImageDecoder;
+  jobsApi?: JobsApiClient;
+  pollingInitialDelayMs?: number;
+  pollingPause?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   onSubmit?: (
     images: { imageA: File; imageB: File; operation: "face_quality" },
     token: string,
-  ) => Promise<string | void>;
+  ) => Promise<JobStatusResponse>;
 }
 
 const SLOT_LABELS: Record<ImageSlot, string> = {
@@ -32,6 +39,7 @@ const AUTH_MESSAGES: Record<string, string> = {
   AUTH_SERVICE_UNAVAILABLE: "The sign-in service could not be reached. Please try again.",
   INVALID_AUTH_RESPONSE: "The sign-in service returned an unexpected response.",
   LOGOUT_FAILED: "Sign-out could not be confirmed. Your local session has been cleared.",
+  SESSION_REVOKED: "Your session is no longer valid. Please sign in again.",
 };
 
 function authMessage(code: string | undefined): string {
@@ -64,6 +72,7 @@ function errorText(error: unknown): string {
 
 export class PortraitApp {
   private readonly api: AuthApiClient | null;
+  private readonly jobsApi: JobsApiClient | null;
   private readonly windowRef: Window;
   private readonly slots: Record<ImageSlot, PreparedImage | null> = {
     "image-a": null,
@@ -79,6 +88,14 @@ export class PortraitApp {
   private pendingPopup: Window | null = null;
   private popupPollTimer: number | null = null;
   private submitting = false;
+  private jobPollController: AbortController | null = null;
+  private currentJob: JobStatusResponse | null = null;
+  private pollingNote = "";
+  private jobError = "";
+  private resultReport: ProcessingResultReport | null = null;
+  private resultLoading = false;
+  private resultError = false;
+  private deletingJob = false;
   private disposed = false;
   readonly ready: Promise<void>;
 
@@ -90,6 +107,7 @@ export class PortraitApp {
     this.api = options.apiBaseUrl
       ? new AuthApiClient(options.apiBaseUrl, options.fetcher)
       : null;
+    this.jobsApi = options.jobsApi ?? null;
     this.renderShell();
     this.bindEvents();
     this.windowRef.addEventListener("message", this.onMessage);
@@ -102,6 +120,8 @@ export class PortraitApp {
     if (this.popupPollTimer !== null) this.windowRef.clearInterval(this.popupPollTimer);
     this.popupPollTimer = null;
     this.pendingPopup = null;
+    this.jobPollController?.abort();
+    this.jobPollController = null;
     this.clearSession();
     for (const slot of Object.keys(this.slots) as ImageSlot[]) {
       releasePreparedImage(this.slots[slot]);
@@ -196,6 +216,44 @@ export class PortraitApp {
           </div>
         </form>
 
+        <section id="job-panel" class="job-panel panel" aria-labelledby="job-title" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">Analysis status</p>
+              <h2 id="job-title">Your job</h2>
+            </div>
+            <span id="job-state-badge" class="job-state-badge"></span>
+          </div>
+          <p id="job-state-message" class="status-line" role="status" aria-live="polite"></p>
+          <p id="job-network-note" class="network-note" role="status" aria-live="polite" hidden></p>
+          <ol id="job-progress" class="job-progress" aria-label="Processing steps">
+            <li data-step="upload">Images received</li>
+            <li data-step="queue">Queued for processing</li>
+            <li data-step="processing">Image analysis</li>
+            <li data-step="complete">Result ready</li>
+          </ol>
+          <p id="job-error" class="inline-error" role="alert" hidden></p>
+          <p id="result-loading" class="status-line" role="status" aria-live="polite" hidden>Loading the validated result…</p>
+          <div id="result-error" class="result-error" role="alert" hidden>
+            <p>The job completed, but its report could not be loaded.</p>
+            <button id="retry-result" class="button button-secondary" type="button">Retry loading report</button>
+          </div>
+          <section id="result-panel" class="result-panel" aria-labelledby="result-title" hidden>
+            <div class="result-heading">
+              <div>
+                <p class="eyebrow">Completed analysis</p>
+                <h3 id="result-title">Face quality report</h3>
+              </div>
+              <button id="download-result" class="button button-secondary" type="button">Download JSON</button>
+            </div>
+            <p class="result-disclaimer">Results are image-quality estimates only. Face detection does not identify people or verify identity.</p>
+            <div id="result-content" class="result-content"></div>
+          </section>
+          <div class="job-actions">
+            <button id="delete-job" class="text-button" type="button" hidden>Delete job and selected images</button>
+          </div>
+        </section>
+
         <aside class="privacy-note panel" aria-labelledby="privacy-title">
           <h2 id="privacy-title">Privacy and scope</h2>
           <p>Face detection locates face regions; it does not identify a person or verify identity. Quality indicators are estimates, not guarantees. Only analyze images you are authorized to use.</p>
@@ -246,6 +304,15 @@ export class PortraitApp {
     this.root.querySelector<HTMLButtonElement>("#sign-in")?.addEventListener("click", this.startSignIn);
     this.root.querySelector<HTMLButtonElement>("#sign-out")?.addEventListener("click", () => {
       void this.signOut();
+    });
+    this.root.querySelector<HTMLButtonElement>("#retry-result")?.addEventListener("click", () => {
+      void this.loadCurrentResult();
+    });
+    this.root.querySelector<HTMLButtonElement>("#download-result")?.addEventListener("click", () => {
+      this.downloadResult();
+    });
+    this.root.querySelector<HTMLButtonElement>("#delete-job")?.addEventListener("click", () => {
+      void this.deleteCurrentJob();
     });
     this.root.querySelector<HTMLFormElement>("#analysis-form")?.addEventListener("submit", (event) => {
       void this.submit(event);
@@ -398,7 +465,12 @@ export class PortraitApp {
       if (!this.disposed) {
         this.authLoading = false;
         this.renderAuth();
+        this.renderJob();
         this.updateSubmitState();
+        if (this.authenticated && token && this.currentJob && this.isJobActive()) {
+          this.pollingNote = "";
+          void this.monitorJob(this.currentJob, token);
+        }
       }
     }
   }
@@ -426,6 +498,12 @@ export class PortraitApp {
     this.token = null;
     this.expiresAt = null;
     this.authenticated = false;
+    if (this.jobPollController && this.isJobActive()) {
+      this.jobPollController.abort();
+      this.jobPollController = null;
+      this.pollingNote = "Sign in again to resume job status updates.";
+    }
+    if (this.currentJob && !this.disposed) this.renderJob();
   }
 
   private renderAuth(): void {
@@ -457,6 +535,7 @@ export class PortraitApp {
   }
 
   private async loadFile(slot: ImageSlot, file: File): Promise<void> {
+    if (this.currentJob) return;
     const version = ++this.slotVersions[slot];
     this.setSlotError(slot, "");
     let prepared: PreparedImage;
@@ -477,6 +556,7 @@ export class PortraitApp {
   }
 
   private removeSlot(slot: ImageSlot): void {
+    if (this.currentJob) return;
     this.slotVersions[slot] += 1;
     releasePreparedImage(this.slots[slot]);
     this.slots[slot] = null;
@@ -496,6 +576,8 @@ export class PortraitApp {
   private renderSlot(slot: ImageSlot): void {
     const preview = this.root.querySelector<HTMLElement>(`[data-preview-slot="${slot}"]`);
     if (!preview) return;
+    const input = this.root.querySelector<HTMLInputElement>(`[data-file-slot="${slot}"]`);
+    if (input) input.disabled = this.isJobActive();
     preview.replaceChildren();
     const image = this.slots[slot];
     if (!image) {
@@ -526,6 +608,7 @@ export class PortraitApp {
     remove.className = "text-button remove-image";
     remove.textContent = `Remove ${SLOT_LABELS[slot].toLowerCase()}`;
     remove.setAttribute("aria-label", `Remove ${SLOT_LABELS[slot]}: ${image.file.name}`);
+    remove.disabled = this.isJobActive();
     remove.addEventListener("click", () => this.removeSlot(slot));
     preview.append(figure, remove);
   }
@@ -536,9 +619,12 @@ export class PortraitApp {
     if (!submit || !status) return;
     const hasBothImages = Boolean(this.slots["image-a"] && this.slots["image-b"]);
     const authorized = this.root.querySelector<HTMLInputElement>("#authorized-use")?.checked ?? false;
-    submit.disabled = !this.authenticated || !hasBothImages || !authorized || !this.options.onSubmit || this.submitting;
+    submit.disabled = !this.authenticated || !hasBothImages || !authorized || !this.options.onSubmit ||
+      this.submitting || this.currentJob !== null;
 
-    if (!this.authenticated) status.textContent = "Sign in before you can submit an analysis.";
+    if (this.isJobActive()) status.textContent = "This analysis is still active. Wait for it to finish before starting another.";
+    else if (this.currentJob) status.textContent = "Delete the previous job and its selected images before starting another analysis.";
+    else if (!this.authenticated) status.textContent = "Sign in before you can submit an analysis.";
     else if (!hasBothImages) status.textContent = "Add two valid images to continue.";
     else if (!authorized) status.textContent = "Confirm you are authorized to use both images.";
     else if (!this.options.onSubmit) status.textContent = "Secure job submission will be enabled when the job service is connected. No images have been uploaded.";
@@ -550,7 +636,7 @@ export class PortraitApp {
     const imageA = this.slots["image-a"];
     const imageB = this.slots["image-b"];
     const authorized = this.root.querySelector<HTMLInputElement>("#authorized-use")?.checked ?? false;
-    if (!this.authenticated || !this.token || !imageA || !imageB || !authorized || !this.options.onSubmit) return;
+    if (!this.authenticated || !this.token || !imageA || !imageB || !authorized || !this.options.onSubmit || this.currentJob) return;
 
     const error = this.root.querySelector<HTMLElement>("#submit-error");
     if (error) error.hidden = true;
@@ -558,12 +644,23 @@ export class PortraitApp {
     this.updateSubmitState();
     let successMessage = "";
     try {
-      const jobId = await this.options.onSubmit(
+      const job = await this.options.onSubmit(
         { imageA: imageA.file, imageB: imageB.file, operation: "face_quality" },
         this.token,
       );
-      successMessage = jobId ? `Analysis queued. Job reference: ${jobId}` : "Analysis request submitted.";
+      this.currentJob = job;
+      this.resultReport = null;
+      this.resultError = false;
+      this.jobError = "";
+      this.pollingNote = "";
+      this.renderJob();
+      this.renderSlot("image-a");
+      this.renderSlot("image-b");
+      this.updateSubmitState();
+      successMessage = this.jobStatusMessage(job);
+      if (this.jobsApi && this.token) void this.monitorJob(job, this.token);
     } catch (submitError) {
+      this.handleUnauthorizedJobError(submitError);
       if (error) {
         error.textContent = submitError instanceof Error && "code" in submitError
           ? this.jobErrorText(String(submitError.code))
@@ -588,8 +685,225 @@ export class PortraitApp {
       UNAUTHORIZED: "Your session is no longer valid. Sign in again before submitting.",
       CONTENT_TYPE_MISMATCH: "One image format was not accepted. Choose a supported image and retry.",
       INVALID_API_RESPONSE: "The processing service returned an unexpected response.",
+      PROCESSING_FAILED: "The processor could not complete this analysis.",
+      IMAGE_ANALYSIS_FAILED: "An image could not be analyzed. Check the files and try again.",
+      RESULT_NOT_AVAILABLE: "The job completed, but its report is not available yet.",
+      CANCEL_REQUIRED: "This job is still active. Cancellation is not available yet.",
+      JOB_EXPIRED: "This job expired and its temporary files may have been removed.",
+      JOB_NOT_FOUND: "This job is no longer available.",
+      INVALID_PROCESSING_RESULT: "The processor returned a report that could not be validated.",
     };
-    return messages[code] ?? "The analysis could not be started. Please try again.";
+    return messages[code] ?? "This request could not be completed. Please try again.";
+  }
+
+  private isJobActive(): boolean {
+    return this.currentJob !== null && ["CREATED", "UPLOADING", "READY", "QUEUED", "RUNNING"].includes(this.currentJob.status);
+  }
+
+  private jobStatusMessage(job: JobStatusResponse): string {
+    const messages: Record<JobStatusResponse["status"], string> = {
+      CREATED: "Job created. Preparing the secure image upload.",
+      UPLOADING: "Images are being uploaded securely.",
+      READY: "Images are ready for processing.",
+      QUEUED: "Analysis queued. Waiting for the dedicated processor; a queued job is preserved while the runner is offline.",
+      RUNNING: "The processor is analyzing both images independently.",
+      COMPLETED: "Analysis complete. Review the quality report below.",
+      FAILED: "The analysis failed. Review the safe error message below.",
+      CANCELLED: "The analysis was cancelled.",
+      EXPIRED: "The job expired. Temporary service data may have been cleaned up.",
+    };
+    return messages[job.status];
+  }
+
+  private renderJob(): void {
+    const panel = this.root.querySelector<HTMLElement>("#job-panel");
+    const badge = this.root.querySelector<HTMLElement>("#job-state-badge");
+    const stateMessage = this.root.querySelector<HTMLElement>("#job-state-message");
+    const networkNote = this.root.querySelector<HTMLElement>("#job-network-note");
+    const error = this.root.querySelector<HTMLElement>("#job-error");
+    const resultLoading = this.root.querySelector<HTMLElement>("#result-loading");
+    const resultError = this.root.querySelector<HTMLElement>("#result-error");
+    const resultPanel = this.root.querySelector<HTMLElement>("#result-panel");
+    const deleteButton = this.root.querySelector<HTMLButtonElement>("#delete-job");
+    if (!panel || !badge || !stateMessage || !networkNote || !error || !resultLoading || !resultError || !resultPanel || !deleteButton) {
+      return;
+    }
+    const job = this.currentJob;
+    panel.hidden = !job;
+    if (!job) return;
+
+    badge.textContent = job.status;
+    badge.className = `job-state-badge state-${job.status.toLowerCase()}`;
+    stateMessage.textContent = this.jobStatusMessage(job);
+    networkNote.textContent = this.pollingNote;
+    networkNote.hidden = !this.pollingNote;
+    const errorMessage = this.jobError || (job.status === "FAILED" && job.error_code
+      ? this.jobErrorText(job.error_code)
+      : "");
+    error.textContent = errorMessage;
+    error.hidden = !errorMessage;
+
+    const progressIndex: Record<JobStatusResponse["status"], number> = {
+      CREATED: 0,
+      UPLOADING: 0,
+      READY: 1,
+      QUEUED: 1,
+      RUNNING: 2,
+      COMPLETED: 3,
+      FAILED: 2,
+      CANCELLED: 1,
+      EXPIRED: 1,
+    };
+    const steps = [...this.root.querySelectorAll<HTMLElement>("#job-progress [data-step]")];
+    const activeStep = progressIndex[job.status];
+    steps.forEach((step, index) => {
+      step.classList.toggle("is-complete", job.status === "COMPLETED" || index < activeStep);
+      step.classList.toggle("is-current", !["FAILED", "CANCELLED", "EXPIRED"].includes(job.status) && index === activeStep);
+      step.classList.toggle("is-failed", job.status === "FAILED" && index === activeStep);
+      step.removeAttribute("aria-current");
+      if (index === activeStep && !["COMPLETED", "FAILED", "CANCELLED", "EXPIRED"].includes(job.status)) {
+        step.setAttribute("aria-current", "step");
+      }
+    });
+
+    resultLoading.hidden = !this.resultLoading;
+    resultError.hidden = !this.resultError;
+    resultPanel.hidden = !this.resultReport;
+    deleteButton.hidden = !this.isTerminalJob(job.status) || !this.token;
+    deleteButton.disabled = this.deletingJob;
+    const content = this.root.querySelector<HTMLElement>("#result-content");
+    if (content && this.resultReport) renderProcessingResult(content, this.resultReport);
+    this.setUploadControlsDisabled(this.currentJob !== null);
+  }
+
+  private setUploadControlsDisabled(disabled: boolean): void {
+    this.root.querySelectorAll<HTMLInputElement>("[data-file-slot]").forEach((input) => {
+      input.disabled = disabled;
+    });
+    this.root.querySelectorAll<HTMLButtonElement>(".remove-image").forEach((button) => {
+      button.disabled = disabled;
+    });
+  }
+
+  private isTerminalJob(status: JobStatusResponse["status"]): boolean {
+    return ["COMPLETED", "FAILED", "CANCELLED", "EXPIRED"].includes(status);
+  }
+
+  private async monitorJob(initial: JobStatusResponse, token: string): Promise<void> {
+    if (!this.jobsApi) return;
+    this.jobPollController?.abort();
+    const controller = new AbortController();
+    this.jobPollController = controller;
+    try {
+      const terminal = await monitorJobStatus(
+        initial,
+        () => this.jobsApi!.getStatus(token, initial.job_id),
+        {
+          signal: controller.signal,
+          onStatus: (job) => {
+            if (this.disposed) return;
+            this.currentJob = job;
+            this.pollingNote = "";
+            this.renderJob();
+            this.updateSubmitState();
+          },
+          onRetry: () => {
+            if (this.disposed) return;
+            this.pollingNote = "Connection interrupted. Job status checks will retry with backoff.";
+            this.renderJob();
+          },
+          initialDelayMs: this.options.pollingInitialDelayMs,
+          pause: this.options.pollingPause,
+        },
+      );
+      if (!terminal || this.disposed) return;
+      this.currentJob = terminal;
+      this.renderJob();
+      this.updateSubmitState();
+      if (terminal.status === "COMPLETED") await this.loadCurrentResult(token);
+    } catch (error) {
+      if (this.disposed || controller.signal.aborted) return;
+      this.handleUnauthorizedJobError(error);
+      this.jobError = error instanceof JobsApiError
+        ? this.jobErrorText(error.code)
+        : "Job status could not be retrieved. Please try again.";
+      this.renderJob();
+    } finally {
+      if (this.jobPollController === controller) this.jobPollController = null;
+    }
+  }
+
+  private async loadCurrentResult(token = this.token): Promise<void> {
+    const job = this.currentJob;
+    if (!job || job.status !== "COMPLETED" || !token || !this.jobsApi || this.resultLoading) return;
+    this.resultLoading = true;
+    this.resultError = false;
+    this.renderJob();
+    try {
+      this.resultReport = await this.jobsApi.getResult(token, job.job_id);
+      this.jobError = "";
+    } catch (error) {
+      this.handleUnauthorizedJobError(error);
+      this.resultError = true;
+      this.jobError = error instanceof JobsApiError
+        ? this.jobErrorText(error.code)
+        : "The completed report could not be retrieved. Please try again.";
+    } finally {
+      this.resultLoading = false;
+      if (!this.disposed) this.renderJob();
+    }
+  }
+
+  private downloadResult(): void {
+    if (!this.resultReport) return;
+    const blob = new Blob([`${JSON.stringify(this.resultReport, null, 2)}\n`], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `portraitlab-${this.resultReport.job_id}.json`;
+    anchor.hidden = true;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    this.windowRef.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  private async deleteCurrentJob(): Promise<void> {
+    const job = this.currentJob;
+    if (!job || !this.isTerminalJob(job.status) || !this.token || !this.jobsApi || this.deletingJob) return;
+    this.deletingJob = true;
+    this.jobError = "";
+    this.renderJob();
+    try {
+      await this.jobsApi.deleteJob(this.token, job.job_id);
+      this.currentJob = null;
+      this.resultReport = null;
+      this.resultError = false;
+      this.pollingNote = "";
+      const authorization = this.root.querySelector<HTMLInputElement>("#authorized-use");
+      if (authorization) authorization.checked = false;
+      this.removeSlot("image-a");
+      this.removeSlot("image-b");
+    } catch (error) {
+      this.handleUnauthorizedJobError(error);
+      this.jobError = error instanceof JobsApiError
+        ? this.jobErrorText(error.code)
+        : "Job data could not be deleted. Please try again.";
+    } finally {
+      this.deletingJob = false;
+      this.renderJob();
+      this.updateSubmitState();
+    }
+  }
+
+  private handleUnauthorizedJobError(error: unknown): void {
+    if (!(error instanceof JobsApiError) || error.code !== "UNAUTHORIZED") return;
+    this.clearSession();
+    this.authError = authMessage("SESSION_REVOKED");
+    this.renderAuth();
+    this.updateSubmitState();
   }
 }
 

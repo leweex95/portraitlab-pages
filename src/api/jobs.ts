@@ -1,4 +1,5 @@
-import type { CreateJobResponse, StartJobResponse } from "./types";
+import { isProcessingResultReport } from "./types";
+import type { CreateJobResponse, JobStatusResponse, ProcessingResultReport, StartJobResponse } from "./types";
 
 const API_PREFIX = "/api/v1";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -48,6 +49,24 @@ export class JobsApiClient {
     }
   }
 
+  async getStatus(token: string, jobId: string): Promise<JobStatusResponse> {
+    const payload = await this.request("GET", `/jobs/${encodeURIComponent(jobId)}`, token);
+    if (!isRecord(payload) || !isJob(payload.job)) throw new JobsApiError("INVALID_API_RESPONSE");
+    return payload.job;
+  }
+
+  async getResult(token: string, jobId: string): Promise<ProcessingResultReport> {
+    const payload = await this.request("GET", `/jobs/${encodeURIComponent(jobId)}/result`, token);
+    if (!isProcessingResultReport(payload) || payload.job_id !== jobId) {
+      throw new JobsApiError("INVALID_API_RESPONSE");
+    }
+    return payload;
+  }
+
+  async deleteJob(token: string, jobId: string): Promise<void> {
+    await this.request("DELETE", `/jobs/${encodeURIComponent(jobId)}`, token);
+  }
+
   private async create(token: string): Promise<CreateJobResponse["job"]> {
     const payload = await this.request(
       "POST",
@@ -92,7 +111,7 @@ export class JobsApiClient {
   }
 
   private async request(
-    method: "POST" | "PUT",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     token: string,
     extraHeaders: Record<string, string> = {},

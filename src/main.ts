@@ -12,10 +12,10 @@ try {
   const jobsApi = apiBaseUrl ? new JobsApiClient(apiBaseUrl) : null;
   mountApp(root, {
     apiBaseUrl,
+    jobsApi: jobsApi ?? undefined,
     onSubmit: jobsApi
-      ? async ({ imageA, imageB }, token) => {
-          const job = await jobsApi.submitImages(token, imageA, imageB);
-          return job.job_id;
+        ? async ({ imageA, imageB }, token) => {
+          return jobsApi.submitImages(token, imageA, imageB);
         }
       : undefined,
   });
