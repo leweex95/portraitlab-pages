@@ -1,0 +1,82 @@
+name: Verify and deploy PortraitLab Pages
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+    steps:
+      - name: Check out tested frontend source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Check types
+        run: npm run check
+      - name: Lint source and browser tests
+        run: npm run lint
+      - name: Run unit tests
+        run: npm test
+      - name: Check dependency advisories
+        run: npm audit --audit-level=high
+      - name: Build production site
+        run: npm run build
+      - name: Inspect public Pages artifact
+        run: npm run check:artifact
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run production browser smoke tests
+        run: npm run test:e2e
+      - name: Preserve only the tested static site
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-pages-site
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.PAGES_DEPLOY_ENABLED == 'true'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Download the artifact produced by verification
+        uses: actions/download-artifact@v4
+        with:
+          name: tested-pages-site
+          path: dist
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+      - name: Package only the static Vite build
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - name: Deploy verified site
+        id: deployment
+        uses: actions/deploy-pages@v4
