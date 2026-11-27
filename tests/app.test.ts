@@ -35,7 +35,7 @@ function makeFile(name: string, type = "image/png"): File {
   return new File([new Uint8Array([1, 2, 3])], name, { type });
 }
 
-function jobStatus(status: "QUEUED" | "COMPLETED" | "FAILED" = "QUEUED") {
+function jobStatus(status: "QUEUED" | "COMPLETED" | "FAILED" | "CANCELLED" | "EXPIRED" = "QUEUED") {
   return {
     job_id: "00000000-0000-4000-8000-000000000001",
     status,
@@ -358,6 +358,101 @@ describe("PortraitLab authentication and upload controls", () => {
     expect(root.querySelector("#job-error")?.textContent).toContain("processor could not complete");
     expect(root.querySelector("#result-panel")?.hasAttribute("hidden")).toBe(true);
     expect(root.textContent).not.toContain("stack trace");
+  });
+
+  it.each([
+    ["CANCELLED", "The analysis was cancelled."],
+    ["EXPIRED", "The job expired."],
+  ] as const)("renders the terminal %s lifecycle state", async (state, expectedMessage) => {
+    addSessionHandoff();
+    const jobsApi = new JobsApiClient(API_URL, vi.fn(async () => Response.json({ job: jobStatus(state) })) as typeof fetch);
+    app = mountApp(root, {
+      apiBaseUrl: API_URL,
+      fetcher: authFetcher(),
+      jobsApi,
+      pollingPause: async () => {},
+      decodeImage: async () => ({ width: 320, height: 240 }),
+      onSubmit: async () => jobStatus(),
+    });
+    await app.ready;
+    await chooseFile("image-a", makeFile("terminal-a.png"), "terminal-a.png");
+    await chooseFile("image-b", makeFile("terminal-b.png"), "terminal-b.png");
+    root.querySelector<HTMLInputElement>("#authorized-use")!.click();
+    root.querySelector<HTMLFormElement>("#analysis-form")!.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() => expect(root.querySelector("#job-state-badge")?.textContent).toBe(state));
+    expect(root.querySelector("#job-state-message")?.textContent).toContain(expectedMessage);
+    expect(root.querySelector<HTMLButtonElement>("#delete-job")?.hidden).toBe(false);
+  });
+
+  it("cancels an active job and clears its remote record and local previews", async () => {
+    addSessionHandoff();
+    const jobFetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "DELETE") {
+        expect(new URL(input.toString()).pathname).toBe("/api/v1/jobs/00000000-0000-4000-8000-000000000001");
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ job: jobStatus() });
+    }) as typeof fetch;
+    const jobsApi = new JobsApiClient(API_URL, jobFetcher);
+    app = mountApp(root, {
+      apiBaseUrl: API_URL,
+      fetcher: authFetcher(),
+      jobsApi,
+      pollingPause: (_milliseconds, signal) => new Promise<void>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError")), { once: true });
+      }),
+      decodeImage: async () => ({ width: 320, height: 240 }),
+      onSubmit: async () => jobStatus(),
+    });
+    await app.ready;
+    await chooseFile("image-a", makeFile("cancel-a.png"), "cancel-a.png");
+    await chooseFile("image-b", makeFile("cancel-b.png"), "cancel-b.png");
+    root.querySelector<HTMLInputElement>("#authorized-use")!.click();
+    root.querySelector<HTMLFormElement>("#analysis-form")!.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>("#cancel-job")?.hidden).toBe(false));
+    root.querySelector<HTMLButtonElement>("#cancel-job")!.click();
+
+    await vi.waitFor(() => expect(root.querySelector<HTMLElement>("#job-panel")?.hidden).toBe(true));
+    expect(vi.mocked(jobFetcher).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
+    expect(root.querySelector("[data-preview-slot='image-a']")?.textContent).toContain("No image selected");
+    expect(root.querySelector("[data-preview-slot='image-b']")?.textContent).toContain("No image selected");
+  });
+
+  it("retains an active job when GitHub cancellation is pending", async () => {
+    addSessionHandoff();
+    const jobFetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "DELETE") return Response.json({ error: "CANCELLATION_PENDING" }, { status: 409 });
+      return Response.json({ job: jobStatus() });
+    }) as typeof fetch;
+    app = mountApp(root, {
+      apiBaseUrl: API_URL,
+      fetcher: authFetcher(),
+      jobsApi: new JobsApiClient(API_URL, jobFetcher),
+      pollingPause: (_milliseconds, signal) => new Promise<void>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError")), { once: true });
+      }),
+      decodeImage: async () => ({ width: 320, height: 240 }),
+      onSubmit: async () => jobStatus(),
+    });
+    await app.ready;
+    await chooseFile("image-a", makeFile("pending-a.png"), "pending-a.png");
+    await chooseFile("image-b", makeFile("pending-b.png"), "pending-b.png");
+    root.querySelector<HTMLInputElement>("#authorized-use")!.click();
+    root.querySelector<HTMLFormElement>("#analysis-form")!.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>("#cancel-job")?.hidden).toBe(false));
+    root.querySelector<HTMLButtonElement>("#cancel-job")!.click();
+
+    await vi.waitFor(() => expect(root.querySelector("#job-error")?.textContent).toContain("not visible yet"));
+    expect(root.querySelector("#job-state-badge")?.textContent).toBe("QUEUED");
+    expect(root.querySelector("[data-preview-slot='image-a']")?.textContent).toContain("pending-a.png");
+    expect(root.querySelector("[data-preview-slot='image-b']")?.textContent).toContain("pending-b.png");
   });
 
   it("clears the in-memory session after logout", async () => {

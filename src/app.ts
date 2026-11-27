@@ -96,6 +96,7 @@ export class PortraitApp {
   private resultLoading = false;
   private resultError = false;
   private deletingJob = false;
+  private cancellingJob = false;
   private disposed = false;
   readonly ready: Promise<void>;
 
@@ -250,6 +251,7 @@ export class PortraitApp {
             <div id="result-content" class="result-content"></div>
           </section>
           <div class="job-actions">
+            <button id="cancel-job" class="text-button" type="button" hidden>Cancel analysis and delete images</button>
             <button id="delete-job" class="text-button" type="button" hidden>Delete job and selected images</button>
           </div>
         </section>
@@ -313,6 +315,9 @@ export class PortraitApp {
     });
     this.root.querySelector<HTMLButtonElement>("#delete-job")?.addEventListener("click", () => {
       void this.deleteCurrentJob();
+    });
+    this.root.querySelector<HTMLButtonElement>("#cancel-job")?.addEventListener("click", () => {
+      void this.cancelCurrentJob();
     });
     this.root.querySelector<HTMLFormElement>("#analysis-form")?.addEventListener("submit", (event) => {
       void this.submit(event);
@@ -692,6 +697,10 @@ export class PortraitApp {
       JOB_EXPIRED: "This job expired and its temporary files may have been removed.",
       JOB_NOT_FOUND: "This job is no longer available.",
       INVALID_PROCESSING_RESULT: "The processor returned a report that could not be validated.",
+      CANCELLATION_PENDING: "The processor run is not visible yet. Your queued job and images are unchanged; try cancelling again shortly.",
+      WORKFLOW_CANCELLATION_FAILED: "The processor could not be cancelled. Your job and images are unchanged; retry in a moment.",
+      RATE_LIMITED: "Too many requests were sent. Wait briefly before trying again.",
+      RATE_LIMIT_UNAVAILABLE: "The service could not check its request limit. Please retry shortly.",
     };
     return messages[code] ?? "This request could not be completed. Please try again.";
   }
@@ -725,7 +734,8 @@ export class PortraitApp {
     const resultError = this.root.querySelector<HTMLElement>("#result-error");
     const resultPanel = this.root.querySelector<HTMLElement>("#result-panel");
     const deleteButton = this.root.querySelector<HTMLButtonElement>("#delete-job");
-    if (!panel || !badge || !stateMessage || !networkNote || !error || !resultLoading || !resultError || !resultPanel || !deleteButton) {
+    const cancelButton = this.root.querySelector<HTMLButtonElement>("#cancel-job");
+    if (!panel || !badge || !stateMessage || !networkNote || !error || !resultLoading || !resultError || !resultPanel || !deleteButton || !cancelButton) {
       return;
     }
     const job = this.currentJob;
@@ -771,6 +781,8 @@ export class PortraitApp {
     resultPanel.hidden = !this.resultReport;
     deleteButton.hidden = !this.isTerminalJob(job.status) || !this.token;
     deleteButton.disabled = this.deletingJob;
+    cancelButton.hidden = !this.isJobActive() || !this.token;
+    cancelButton.disabled = this.cancellingJob;
     const content = this.root.querySelector<HTMLElement>("#result-content");
     if (content && this.resultReport) renderProcessingResult(content, this.resultReport);
     this.setUploadControlsDisabled(this.currentJob !== null);
@@ -893,6 +905,36 @@ export class PortraitApp {
         : "Job data could not be deleted. Please try again.";
     } finally {
       this.deletingJob = false;
+      this.renderJob();
+      this.updateSubmitState();
+    }
+  }
+
+  private async cancelCurrentJob(): Promise<void> {
+    const job = this.currentJob;
+    if (!job || !this.isJobActive() || !this.token || !this.jobsApi || this.cancellingJob) return;
+    this.cancellingJob = true;
+    this.jobError = "";
+    this.renderJob();
+    try {
+      await this.jobsApi.deleteJob(this.token, job.job_id);
+      this.jobPollController?.abort();
+      this.jobPollController = null;
+      this.currentJob = null;
+      this.resultReport = null;
+      this.resultError = false;
+      this.pollingNote = "";
+      const authorization = this.root.querySelector<HTMLInputElement>("#authorized-use");
+      if (authorization) authorization.checked = false;
+      this.removeSlot("image-a");
+      this.removeSlot("image-b");
+    } catch (error) {
+      this.handleUnauthorizedJobError(error);
+      this.jobError = error instanceof JobsApiError
+        ? this.jobErrorText(error.code)
+        : "The processor could not be cancelled. Your job remains available; please retry.";
+    } finally {
+      this.cancellingJob = false;
       this.renderJob();
       this.updateSubmitState();
     }
