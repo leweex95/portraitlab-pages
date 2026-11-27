@@ -1,4 +1,4 @@
-/** Stable API shapes for the frontend shell; these types do not imply live routes. */
+/** Versioned Worker API shapes used by the frontend. */
 
 export type JobState =
   | "CREATED"
@@ -34,4 +34,13 @@ export interface JobStatusResponse {
   processing_started_at: string | null;
   completed_at: string | null;
   error_code: string | null;
+}
+
+export interface CreateJobResponse {
+  job: JobStatusResponse;
+}
+
+export interface StartJobResponse {
+  job: JobStatusResponse;
+  already_started: boolean;
 }
